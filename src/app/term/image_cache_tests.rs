@@ -349,7 +349,7 @@ fn a_replaced_large_image_stays_drawn_until_its_successor_is_ready() {
     assert_ne!(blue, red);
     assert!(
         !cached.ready(),
-        "a 2560x1400 frame takes its worker a moment"
+        "without a GPU uploader, blue waits for the 500 ms upload grace"
     );
     assert_eq!(
         handle(cached.drawn()).0,
@@ -424,4 +424,42 @@ fn held_large_image_schedules_wake_and_releases_at_upload_grace() {
         !pane.term.release_held_images(grace_at),
         "releasing is one-shot"
     );
+}
+
+#[test]
+fn identical_large_image_replacement_preserves_upload_grace_timestamp() {
+    let mut pane = Pane::new(&kitty(1, 2049, 1, [255, 0, 0, 255]));
+    let key = (pane.screen(), 1);
+    let red_entry = pane.term.images[&key].entry.as_ref().unwrap().0.clone();
+    assert!(red_entry.wait().is_ok());
+    pane.term
+        .images
+        .get_mut(&key)
+        .unwrap()
+        .entry
+        .as_mut()
+        .unwrap()
+        .1 = Instant::now() - LARGE_IMAGE_UPLOAD_GRACE;
+    assert!(pane.term.images[&key].ready());
+    let red = handle(&pane.term.images[&key].texture).0;
+
+    // Replace red with blue and wait for decode (still non-resident without a GPU uploader).
+    let blue_cmd = kitty(1, 2049, 1, [0, 0, 255, 255]);
+    pane.show(&blue_cmd);
+    let blue_entry = pane.term.images[&key].entry.as_ref().unwrap().0.clone();
+    assert!(blue_entry.wait().is_ok());
+    let first_asked = pane.term.images[&key].entry.as_ref().unwrap().1;
+
+    // Retransmitting the exact same blue image yields a fresh Arc<ImagePixels> with the same
+    // content-addressed cache entry; its original grace timestamp must not reset.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    pane.show(&blue_cmd);
+    let cached = &pane.term.images[&key];
+    assert_eq!(cached.entry.as_ref().unwrap().1, first_asked);
+    assert_eq!(handle(cached.drawn()).0, red);
+    assert!(
+        pane.term
+            .release_held_images(first_asked + LARGE_IMAGE_UPLOAD_GRACE)
+    );
+    assert!(pane.term.images[&key].held.is_none());
 }

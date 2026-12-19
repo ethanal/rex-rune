@@ -199,14 +199,19 @@ pub struct TerminalStream {
     pub snapshot_count: usize,
     pub exit_code: Option<i64>,
     graphics_ready: bool,
-    /// When the running program began its current synchronized update.
-    held_since: Option<Instant>,
+    /// When the current continuous hold (mode 2026, chunked image, or alternating between
+    /// them) began. Cleared only once nothing is trying to hold so overlapping holds never
+    /// starve draws past [`RENDER_HOLD_LIMIT`].
+    hold_since: Option<Instant>,
+    /// Set once the continuous hold hits [`RENDER_HOLD_LIMIT`] and forces a draw; cleared
+    /// once neither mode 2026 nor an active chunked image wants to hold.
+    hold_expired: bool,
     /// A Kitty image arriving in chunks, during which Ghostty has no image to draw.
     image_load: graphics::ChunkedLoad,
-    /// When the image arriving in chunks began.
-    image_since: Option<Instant>,
-    /// Set once the current open image hold hits a limit, so it is not restarted until closed.
-    image_expired: bool,
+    /// Generation and start time of the current chunked image hold.
+    image_hold: Option<(u64, Instant)>,
+    /// Generation of a chunked image hold that already hit a limit, so it is not restarted.
+    image_expired_gen: Option<u64>,
     /// The cursor this client draws until the program asks for a shape of its own.
     cursor_style: CursorShape,
 }
@@ -220,10 +225,11 @@ impl TerminalStream {
             snapshot_count: 0,
             exit_code: None,
             graphics_ready: false,
-            held_since: None,
+            hold_since: None,
+            hold_expired: false,
             image_load: graphics::ChunkedLoad::default(),
-            image_since: None,
-            image_expired: false,
+            image_hold: None,
+            image_expired_gen: None,
             cursor_style: CursorShape::Block,
         }
     }
@@ -243,46 +249,71 @@ impl TerminalStream {
     /// blank. A hold past [`RENDER_HOLD_LIMIT`] is ended here, as a program may never end it.
     ///
     /// A Kitty image arriving in chunks holds rendering too, for at most
-    /// [`IMAGE_HOLD_LIMIT`]: Ghostty drops the image it replaces when the first chunk
-    /// arrives, so drawing before the last one would flash the pane without it.
+    /// [`IMAGE_HOLD_LIMIT`] per transmission: Ghostty drops the image it replaces when the
+    /// first chunk arrives, so drawing before the last chunk finishes would flash the pane
+    /// without it. All uninterrupted holds share one continuous [`RENDER_HOLD_LIMIT`] cap so
+    /// alternating mode 2026 and chunked images can never starve draws.
     pub fn render_held(&mut self, now: Instant) -> Result<bool> {
         let Some(terminal) = self.terminal.as_mut() else {
             return Ok(false);
         };
-        let image_held = if self.image_load.open() {
-            if self.image_expired {
-                false
-            } else {
-                let since = *self.image_since.get_or_insert(now);
-                if now.duration_since(since) < IMAGE_HOLD_LIMIT {
-                    true
-                } else {
-                    self.image_since = None;
-                    self.image_expired = true;
+        let sync_open = terminal.mode(Mode::SYNC_OUTPUT)?;
+        let image_gen = self.image_load.open().then(|| self.image_load.generation());
+
+        let image_wants_hold = match image_gen {
+            Some(generation) => {
+                if self.image_expired_gen == Some(generation) {
                     false
+                } else {
+                    let since = match self.image_hold {
+                        Some((held_gen, since)) if held_gen == generation => since,
+                        _ => {
+                            self.image_expired_gen = None;
+                            self.image_hold = Some((generation, now));
+                            now
+                        }
+                    };
+                    if now.duration_since(since) < IMAGE_HOLD_LIMIT {
+                        true
+                    } else {
+                        self.image_hold = None;
+                        self.image_expired_gen = Some(generation);
+                        false
+                    }
                 }
             }
-        } else {
-            self.image_since = None;
-            self.image_expired = false;
-            false
+            None => {
+                self.image_hold = None;
+                self.image_expired_gen = None;
+                false
+            }
         };
-        if !terminal.mode(Mode::SYNC_OUTPUT)? {
-            self.held_since = None;
-            return Ok(image_held);
+
+        let wants_hold = sync_open || image_wants_hold;
+        if !wants_hold {
+            self.hold_since = None;
+            self.hold_expired = false;
+            return Ok(false);
         }
-        let since = *self.held_since.get_or_insert(now);
+
+        if self.hold_expired {
+            return Ok(false);
+        }
+
+        let since = *self.hold_since.get_or_insert(now);
         if now.duration_since(since) < RENDER_HOLD_LIMIT {
             return Ok(true);
         }
-        terminal.set_mode(Mode::SYNC_OUTPUT, false)?;
-        self.held_since = None;
-        if self.image_load.open() {
-            // The pane already waited RENDER_HOLD_LIMIT; do not re-hold for the same
-            // open image transmission on the next tick.
-            self.image_since = None;
-            self.image_expired = true;
+
+        if sync_open {
+            terminal.set_mode(Mode::SYNC_OUTPUT, false)?;
         }
+        if let Some(generation) = image_gen {
+            self.image_hold = None;
+            self.image_expired_gen = Some(generation);
+        }
+        self.hold_since = None;
+        self.hold_expired = true;
         Ok(false)
     }
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
@@ -306,10 +337,11 @@ impl TerminalStream {
                 set_default_cursor(&mut terminal, self.cursor_style)?;
             }
             read_steady_requests(&mut terminal)?;
-            self.held_since = None;
+            self.hold_since = None;
+            self.hold_expired = false;
             self.image_load.reset();
-            self.image_since = None;
-            self.image_expired = false;
+            self.image_hold = None;
+            self.image_expired_gen = None;
             self.terminal = Some(terminal);
             self.snapshot_count += 1;
             tail = rest;
@@ -1353,6 +1385,155 @@ mod tests {
         stream.terminal = None;
         stream.feed(&snapshot).unwrap();
         assert!(!stream.render_held(at_limit).unwrap());
+    }
+    #[test]
+    fn final_chunk_holds_until_terminator_at_every_split() {
+        let mut terminal = Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 20,
+            rows: 6,
+            ..Default::default()
+        })
+        .unwrap();
+        terminal.resize(20, 6, 8, 16).unwrap();
+        let snapshot = ghostty_vt::snapshot::encode(&terminal).unwrap();
+        let initial = b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1,i=1,q=2;/wAA/w==\x1b\\";
+        let first_chunk = b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1,i=1,q=2,m=1;/wAA\x1b\\";
+        let final_chunk = b"\x1b_Gm=0;/w==\x1b\\";
+        let start = Instant::now();
+
+        for split in 0..=final_chunk.len() {
+            let mut stream = TerminalStream::new(42);
+            let mut renderer = Renderer::new().unwrap();
+            stream.feed(&snapshot).unwrap();
+            stream.feed(initial).unwrap();
+            assert_eq!(
+                renderer
+                    .frame(stream.terminal.as_ref().unwrap())
+                    .unwrap()
+                    .images
+                    .len(),
+                1
+            );
+            stream.feed(first_chunk).unwrap();
+            stream.feed(&final_chunk[..split]).unwrap();
+            let held = stream.render_held(start).unwrap();
+            let images = renderer
+                .frame(stream.terminal.as_ref().unwrap())
+                .unwrap()
+                .images
+                .len();
+            assert!(
+                !(!held && images == 0),
+                "split {split}/{}: unheld frame had no image",
+                final_chunk.len()
+            );
+            if split < final_chunk.len() {
+                assert!(held, "split {split}: must stay held before ST completes");
+            } else {
+                assert!(!held, "final split must release");
+                assert_eq!(images, 1, "replacement image must be installed on release");
+            }
+            stream.feed(&final_chunk[split..]).unwrap();
+            assert!(!stream.render_held(start).unwrap());
+            assert_eq!(
+                renderer
+                    .frame(stream.terminal.as_ref().unwrap())
+                    .unwrap()
+                    .images
+                    .len(),
+                1
+            );
+        }
+    }
+    #[test]
+    fn alternating_mode_2026_and_chunked_images_cannot_starve_draws() {
+        let terminal = Terminal::new(ghostty_vt::TerminalOptions::default()).unwrap();
+        let mut stream = TerminalStream::new(42);
+        stream
+            .feed(&ghostty_vt::snapshot::encode(&terminal).unwrap())
+            .unwrap();
+        let start = Instant::now();
+        let step = Duration::from_millis(8);
+        let mut now = start;
+        let mut draws = Vec::new();
+
+        // Alternate overlapping 720 ms mode 2026 holds and 240 ms chunked image holds
+        // across 4 seconds (cycle = 920 ms, overlapping by 20 ms at both handoffs so
+        // neither individual limit is hit before the handoff).
+        let mut sync_on = false;
+        let mut image_on = false;
+        let end = start + Duration::from_secs(4);
+        while now <= end {
+            let phase = now.duration_since(start).as_millis() % 920;
+            let want_sync = phase < 720;
+            let want_image = !(20..700).contains(&phase);
+            if want_sync && !sync_on {
+                stream.feed(b"\x1b[?2026h").unwrap();
+            }
+            if want_image && !image_on {
+                stream
+                    .feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2,m=1;AAAA\x1b\\")
+                    .unwrap();
+                image_on = true;
+            }
+            if !want_sync && sync_on {
+                stream.feed(b"\x1b[?2026l").unwrap();
+            }
+            if !want_image && image_on {
+                stream.feed(b"\x1b_Gm=0;AA\x1b\\").unwrap();
+                image_on = false;
+            }
+            if !stream.render_held(now).unwrap() {
+                draws.push(now);
+            }
+            sync_on = stream.sync_output().unwrap();
+            now += step;
+        }
+        assert!(
+            draws.len() >= 3,
+            "overlapping holds must not starve draws across 4 s: {draws:?}"
+        );
+        let max_wait = RENDER_HOLD_LIMIT + step;
+        let mut prev = start;
+        for drawn_at in draws {
+            assert!(
+                drawn_at.duration_since(prev) <= max_wait,
+                "gap between draws exceeded RENDER_HOLD_LIMIT: {:?}",
+                drawn_at.duration_since(prev)
+            );
+            prev = drawn_at;
+        }
+        assert!(
+            end.duration_since(prev) <= max_wait,
+            "tail without a draw exceeded RENDER_HOLD_LIMIT: {:?}",
+            end.duration_since(prev)
+        );
+    }
+    #[test]
+    fn expired_image_hold_does_not_poison_a_new_transmission() {
+        let terminal = Terminal::new(ghostty_vt::TerminalOptions::default()).unwrap();
+        let mut stream = TerminalStream::new(42);
+        stream
+            .feed(&ghostty_vt::snapshot::encode(&terminal).unwrap())
+            .unwrap();
+        let start = Instant::now();
+        stream
+            .feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2,m=1;AAAA\x1b\\")
+            .unwrap();
+        assert!(stream.render_held(start).unwrap());
+        let expired_at = start + IMAGE_HOLD_LIMIT;
+        assert!(!stream.render_held(expired_at).unwrap());
+
+        // Close the expired transmission and immediately start a new one before the next tick.
+        stream
+            .feed(b"\x1b_Gm=0;AA\x1b\\\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2,m=1;BBBB\x1b\\")
+            .unwrap();
+        assert!(
+            stream
+                .render_held(expired_at + Duration::from_millis(8))
+                .unwrap(),
+            "the new transmission must not inherit the expired flag"
+        );
     }
     #[test]
     fn every_apc_split_and_false_nonce() {

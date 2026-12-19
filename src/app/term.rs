@@ -588,12 +588,27 @@ impl Term {
                         // across the shared/cached boundary. The last frame that was
                         // ready stays on screen until the new one is, so a program that
                         // replaces a large image every frame does not blank the pane.
+                        let previous_entry = cached
+                            .entry
+                            .as_ref()
+                            .map(|(entry, asked)| (entry.id(), *asked));
                         let held = if cached.ready() {
                             Some(cached.texture.clone())
                         } else {
                             cached.held.take()
                         };
-                        (cached.texture, cached.entry) = image_texture(cache, pixels);
+                        let (texture, mut entry) = image_texture(cache, pixels);
+                        // Retransmitting identical pixels returns the same content-addressed
+                        // entry; keep its original request time so upload grace cannot be
+                        // restarted indefinitely.
+                        if let (Some((new_entry, asked)), Some((prev_id, prev_asked))) =
+                            (&mut entry, previous_entry)
+                            && new_entry.id() == prev_id
+                        {
+                            *asked = prev_asked;
+                        }
+                        cached.texture = texture;
+                        cached.entry = entry;
                         cached.held = if cached.ready() { None } else { held };
                         cached.shared = shared;
                     }
