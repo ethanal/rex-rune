@@ -3460,10 +3460,11 @@ fn switch_apps(rt: &mut Runtime<Workspace>) {
 type MenuIs = fn(&PanelKind) -> bool;
 type OpenMenu = Box<dyn Fn(&mut Workspace)>;
 
-/// Every right-click menu and the second lists behind one, each as (name, its kind, how it
-/// opens), over a split workspace with a pinned tab, in a focused window. The slot and
-/// Workspaces menus open against their buttons and take the keyboard; the rest leave it where
-/// it was, as a right-click does.
+/// Every right-click menu and the second lists behind one (each kind `Panel::is_context_menu`
+/// names), each as (name, its kind, how it opens), over a split workspace with a pinned tab and
+/// a floating pane on an API 13 host, in a focused window. The slot and Workspaces menus open
+/// against their buttons and take the keyboard; the rest leave it where it was, as a
+/// right-click does.
 fn every_context_menu(rt: &mut Runtime<Workspace>) -> Vec<(&'static str, MenuIs, OpenMenu)> {
     let pin = rex_rune::settings::PinnedTab {
         endpoint: rt.state.settings.hosts[1].endpoint.clone(),
@@ -3481,6 +3482,22 @@ fn every_context_menu(rt: &mut Runtime<Workspace>) -> Vec<(&'static str, MenuIs,
         s.split_workspace(SplitAxis::Horizontal, tx);
     });
     frames(rt);
+    // The pane menu acts on the host on screen, whose tab gains a floating pane.
+    rt.update(|s, _| {
+        let model = &mut s.hosts[s.active].model;
+        model.protocol.api_revision = Some(13);
+        let session = model.selected.clone().expect("a session");
+        model.views.get_mut(&session).unwrap().windows[0]
+            .layers
+            .push(
+                serde_json::from_value(json!({
+                    "layer_id": "floating", "kind": "floating", "bounds": [0.15, 0.12, 0.7, 0.7],
+                    "layout": {"block_id": "block:float"},
+                    "blocks": [{"block_id": "block:float", "label": "float"}]
+                }))
+                .unwrap(),
+            );
+    });
     rt.window_focus(true);
     frames(rt);
     let saved = rt.state.settings.workspaces[0].id.clone();
@@ -3493,6 +3510,20 @@ fn every_context_menu(rt: &mut Runtime<Workspace>) -> Vec<(&'static str, MenuIs,
             "pane",
             |k| matches!(k, PanelKind::Pane),
             Box::new(|s| s.pane_menu("block:shared".into(), None)),
+        ),
+        // The second list behind the floating pane's menu, through its one layer row.
+        (
+            "floating layer",
+            |k| matches!(k, PanelKind::Layer),
+            Box::new(|s| {
+                s.pane_menu("block:float".into(), None);
+                let row = s
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.label == "Floating layer…")
+                    .expect("the layer row");
+                s.perform(row.action, &mut rune::Tx::default());
+            }),
         ),
         ("tab", |k| matches!(k, PanelKind::Window), {
             let session = session.clone();
