@@ -91,9 +91,6 @@ pub struct Term {
     pub notice: Option<String>,
     pub scroll: f32,
     scroll_target: Option<ScrollTarget>,
-    /// Last non-precise ticked wheel event's `(time, points per tick)`, for recovering whole
-    /// notches Rune reclassifies precise after a fractional tick run.
-    last_ticked_wheel: Option<(f64, f32)>,
     /// A button press forwarded to the program, until its release: the gesture keeps going to
     /// the program even if the program stops tracking or Shift goes down mid-drag.
     pub mouse: Option<MouseGesture>,
@@ -354,7 +351,6 @@ impl Term {
             notice: None,
             scroll: 0.,
             scroll_target: None,
-            last_ticked_wheel: None,
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
@@ -1008,7 +1004,9 @@ impl Term {
 
     /// Lines to dispatch for one wheel event, keeping the fractional remainder only for the
     /// same destination. Recovers whole notches Rune reclassified precise after a fractional
-    /// tick run, without carrying that memory across trackpad gestures.
+    /// tick run, using the window-scoped calibration passed in, without carrying that memory
+    /// across trackpad gestures.
+    #[allow(clippy::too_many_arguments)]
     pub fn wheel_lines(
         &mut self,
         e: &WheelEvent,
@@ -1016,6 +1014,7 @@ impl Term {
         scale: f32,
         multiplier: f32,
         in_copy: bool,
+        last_ticked_wheel: &mut Option<(f64, f32)>,
     ) -> f32 {
         let target = self.scroll_target(in_copy, e.mods.shift);
         if self.scroll_target != Some(target) {
@@ -1024,7 +1023,7 @@ impl Term {
         }
         let effective_dy = e.unrouted_dy.filter(|dy| dy.is_finite()).unwrap_or(e.dy);
         if e.touch || e.momentum || e.phase == GesturePhase::Began {
-            self.last_ticked_wheel = None;
+            *last_ticked_wheel = None;
         }
         let normal_move = !e.touch && !e.momentum && e.phase == GesturePhase::Moved;
         let mut ticks = None;
@@ -1037,7 +1036,7 @@ impl Term {
                         && pts_per_tick > 0.0
                         && let Some(time) = e.time.filter(|time| time.is_finite())
                     {
-                        self.last_ticked_wheel = Some((time, pts_per_tick));
+                        *last_ticked_wheel = Some((time, pts_per_tick));
                     }
                 }
             }
@@ -1045,7 +1044,7 @@ impl Term {
             && !e.page
             && e.ticks.is_none()
             && normal_move
-            && let Some((last_time, pts_per_tick)) = self.last_ticked_wheel
+            && let Some((last_time, pts_per_tick)) = *last_ticked_wheel
             && pts_per_tick > 0.0
             && let Some(time) = e.time.filter(|time| time.is_finite())
         {
@@ -1055,8 +1054,8 @@ impl Term {
                 let magnitude = candidate.abs();
                 let whole = magnitude.round();
                 if whole >= 1.0 && (magnitude - whole).abs() <= 1e-3 {
-                    ticks = Some(candidate);
-                    self.last_ticked_wheel = Some((time, pts_per_tick));
+                    ticks = Some(candidate.round());
+                    *last_ticked_wheel = Some((time, pts_per_tick));
                 }
             }
         }

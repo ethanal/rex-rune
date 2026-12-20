@@ -34,10 +34,7 @@ fn wheel(rt: &mut Runtime<Workspace>, dy: f32) -> u64 {
 fn commands(sent: &flume::Receiver<HostCommand>) -> Vec<Command> {
     sent.try_iter()
         .map(|event| match event {
-            HostCommand::Terminal { block, command, .. } => {
-                assert_eq!(block, "block:a");
-                command
-            }
+            HostCommand::Terminal { command, .. } => command,
             _ => panic!("unexpected host command"),
         })
         .collect()
@@ -84,17 +81,26 @@ fn a_wheel_turn_below_one_line_commits_nothing() {
     assert!(commands(&sent).is_empty(), "and sends nothing");
 }
 
-/// One wheel event over the grid, with the host commands it produced.
+/// One wheel event over `key`'s grid, with the host commands it produced.
+fn send_wheel_to(
+    rt: &mut Runtime<Workspace>,
+    sent: &flume::Receiver<HostCommand>,
+    key: &str,
+    event: rune::WheelEvent,
+) -> Vec<Command> {
+    let [x, y, _, _] = rect(rt, key);
+    let cell = rt.state.metrics().cell;
+    rt.wheel_event(event.at(x + cell.0, y + cell.1));
+    rt.frame(1. / 60.);
+    commands(sent)
+}
+
 fn send_wheel(
     rt: &mut Runtime<Workspace>,
     sent: &flume::Receiver<HostCommand>,
     event: rune::WheelEvent,
 ) -> Vec<Command> {
-    let [x, y, _, _] = rect(rt, "grid:block:a");
-    let cell = rt.state.metrics().cell;
-    rt.wheel_event(event.at(x + cell.0, y + cell.1));
-    rt.frame(1. / 60.);
-    commands(sent)
+    send_wheel_to(rt, sent, "grid:block:a", event)
 }
 
 /// Assert the commands are exactly these local scrolls.
@@ -339,6 +345,78 @@ fn a_trackpad_begin_clears_wheel_notch_recovery() {
     let expected = (0.5 + 120. / cell.1).trunc() as isize;
     assert!(expected > 3, "cell height {}", cell.1);
     assert_scroll(send_wheel(&mut rt, &sent, precise), &[expected]);
+}
+
+#[test]
+fn value120_fractional_ticks_round_the_recovered_whole_notch() {
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    let value120 = |v: f64| {
+        let lines = -(v / 120.0) as f32;
+        rune::WheelEvent::new(0., lines * 120.).ticks(Some(lines))
+    };
+    let whole = rune::WheelEvent::new(0., -120.)
+        .ticks(Some(-1.0))
+        .notch(true);
+    let mut lines = 0;
+    for commands in [
+        send_wheel(&mut rt, &sent, value120(5.0)),
+        send_wheel(&mut rt, &sent, value120(35.0)),
+        send_wheel(&mut rt, &sent, whole),
+    ] {
+        for command in commands {
+            let Command::Scroll(count) = command else {
+                panic!("expected local scroll");
+            };
+            lines += count;
+        }
+    }
+    assert_eq!(lines, 4);
+}
+
+#[test]
+fn fractional_tick_calibrates_a_whole_notch_over_another_pane() {
+    let (mut ws, _host) = tabbed_workspace("split");
+    let (sender, sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:b", &sender, b"left scrollback\r\n");
+    framed_terminal(&mut ws, "block:c", &sender, b"right scrollback\r\n");
+    let mut rt = runtime(ws);
+    rt.check_live_only(false);
+    for _ in 0..8 {
+        rt.frame(1. / 60.);
+    }
+    let _ = sent.try_iter().count();
+    let fractional = rune::WheelEvent::new(0., -60.).ticks(Some(-0.5));
+    assert_scroll(
+        send_wheel_to(&mut rt, &sent, "grid:block:b", fractional),
+        &[1],
+    );
+    for _ in 0..11 {
+        rt.frame(1. / 60.);
+    }
+    let whole = rune::WheelEvent::new(0., -120.)
+        .ticks(Some(-1.0))
+        .notch(true);
+    assert_scroll(send_wheel_to(&mut rt, &sent, "grid:block:c", whole), &[3]);
+}
+
+#[test]
+fn precise_deltas_outside_recovery_stay_on_the_point_scale() {
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    let fractional = rune::WheelEvent::new(0., -60.).ticks(Some(-0.5));
+    assert_scroll(send_wheel(&mut rt, &sent, fractional), &[1]);
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    let cell = rt.state.metrics().cell;
+    let late = rune::WheelEvent::new(0., -120.).precise(true);
+    let expected = (0.5 + 120. / cell.1).trunc() as isize;
+    assert_scroll(send_wheel(&mut rt, &sent, late), &[expected]);
+
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    assert_scroll(send_wheel(&mut rt, &sent, fractional), &[1]);
+    let cell = rt.state.metrics().cell;
+    let non_integer = rune::WheelEvent::new(0., -cell.1 * 4.0).precise(true);
+    assert_scroll(send_wheel(&mut rt, &sent, non_integer), &[4]);
 }
 
 #[test]

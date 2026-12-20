@@ -974,7 +974,14 @@ fn pane_card(
                         let Some(t) = s.terminals.get_mut(&k3) else {
                             return false;
                         };
-                        t.wheel_lines(&e, cell.1, scale, multiplier, in_copy)
+                        t.wheel_lines(
+                            &e,
+                            cell.1,
+                            scale,
+                            multiplier,
+                            in_copy,
+                            &mut s.last_ticked_wheel,
+                        )
                     };
                     // Whether this turn changed what the view draws. A turn that only
                     // accumulates a sub-line delta, or forwards to the program, draws

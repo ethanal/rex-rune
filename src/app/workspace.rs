@@ -148,6 +148,10 @@ pub struct Workspace {
     pub slot_drag: Option<super::slots::SlotDrag>,
     pub remote_dispatch: Option<HostId>,
     pub terminals: HashMap<(HostId, String), Term>,
+    /// Last non-precise ticked wheel event's `(time, points per tick)`, for recovering whole
+    /// notches Rune reclassifies precise after a fractional tick run. Window-scoped because
+    /// Rune's wheel precision lock is window-scoped.
+    pub(super) last_ticked_wheel: Option<(f64, f32)>,
     pub panel: Option<Panel>,
     pub(super) ports_watch: Option<super::ports::Watch>,
     pub(super) program_resume_watch: Option<super::program_resume::Watch>,
@@ -520,6 +524,7 @@ impl Workspace {
             hosts: Vec::new(),
             active,
             terminals: HashMap::new(),
+            last_ticked_wheel: None,
             panel: None,
             ports_watch: None,
             program_resume_watch: None,
