@@ -110,6 +110,19 @@ fn assert_scroll(commands: Vec<Command>, want: &[isize]) {
     assert_eq!(got, want);
 }
 
+fn copy_scrolls(commands: Vec<Command>) -> Vec<i32> {
+    commands
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::CopyMode(input) => match input.op {
+                CopyModeOp::Scroll(lines) => Some(lines),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn notched_wheel_scrolls_three_lines_per_notch_scaled_by_multiplier() {
     let (mut rt, sent) = fixture(b"scrollback\r\n");
@@ -124,7 +137,7 @@ fn notched_wheel_scrolls_three_lines_per_notch_scaled_by_multiplier() {
     assert_scroll(send_wheel(&mut rt, &sent, notch), &[1]);
     assert_scroll(send_wheel(&mut rt, &sent, notch), &[2]);
 
-    // A direction reversal clears the remainder without an extra or missing line.
+    // A direction reversal nets the remainder without an extra or missing line.
     let (mut rt, sent) = fixture(b"scrollback\r\n");
     rt.update(|s, _| s.settings.terminal.scroll_multiplier = 0.5);
     assert_scroll(send_wheel(&mut rt, &sent, notch), &[1]);
@@ -248,4 +261,112 @@ fn mouse_reporting_alternate_and_copy_mode_scale_with_multiplier_and_shift_stays
         ops.iter().any(|op| matches!(op, CopyModeOp::Scroll(6))),
         "{ops:?}"
     );
+}
+
+#[test]
+fn fractional_remainders_do_not_cross_destinations() {
+    let notch = rune::WheelEvent::new(0., -120.)
+        .ticks(Some(-1.0))
+        .notch(true);
+    let shift = rune::WheelEvent::new(-120., 0.)
+        .ticks(Some(-1.0))
+        .notch(true)
+        .mods(Mods {
+            shift: true,
+            ..Mods::default()
+        });
+
+    // Shift+wheel (local history) and a program report keep separate remainders.
+    let (mut rt, sent) = fixture(b"tracking\x1b[?1000h");
+    rt.update(|s, _| s.settings.terminal.scroll_multiplier = 0.5);
+    let program = send_wheel(&mut rt, &sent, notch);
+    assert_eq!(program.len(), 1);
+    assert!(matches!(program[0], Command::Wheel(_)));
+    assert_scroll(send_wheel(&mut rt, &sent, shift), &[1]);
+    let program = send_wheel(&mut rt, &sent, notch);
+    assert_eq!(program.len(), 1);
+    assert!(matches!(program[0], Command::Wheel(_)));
+
+    // Copy mode and normal local scrollback keep separate remainders, and leaving or
+    // re-entering copy mode starts it cleanly.
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    rt.update(|s, tx| s.enter_copy_mode(tx));
+    let _ = sent.try_iter().count();
+    rt.update(|s, _| s.settings.terminal.scroll_multiplier = 0.5);
+    assert_eq!(copy_scrolls(send_wheel(&mut rt, &sent, notch)), [1]);
+    rt.update(|s, _| s.exit_copy_mode());
+    let _ = sent.try_iter().count();
+    assert_scroll(send_wheel(&mut rt, &sent, notch), &[1]);
+
+    rt.update(|s, tx| s.enter_copy_mode(tx));
+    let _ = sent.try_iter().count();
+    assert_eq!(copy_scrolls(send_wheel(&mut rt, &sent, notch)), [1]);
+    rt.update(|s, _| s.exit_copy_mode());
+    let _ = sent.try_iter().count();
+    rt.update(|s, tx| s.enter_copy_mode(tx));
+    let _ = sent.try_iter().count();
+    assert_eq!(copy_scrolls(send_wheel(&mut rt, &sent, notch)), [1]);
+}
+
+#[test]
+fn whole_notch_after_fractional_tick_run_recovers_three_lines_per_notch() {
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    let fractional = rune::WheelEvent::new(0., -60.).ticks(Some(-0.5));
+    let whole = rune::WheelEvent::new(0., -120.)
+        .ticks(Some(-1.0))
+        .notch(true);
+    assert_scroll(send_wheel(&mut rt, &sent, fractional), &[1]);
+    assert_scroll(send_wheel(&mut rt, &sent, whole), &[3]);
+    let key = rt.state.term_key("block:a");
+    let remainder = rt.state.terminals[&key].scroll;
+    assert!(
+        (remainder - 0.5).abs() < 1e-4,
+        "remainder {remainder} after 4.5 lines"
+    );
+}
+
+#[test]
+fn a_trackpad_begin_clears_wheel_notch_recovery() {
+    let (mut rt, sent) = fixture(b"scrollback\r\n");
+    let fractional = rune::WheelEvent::new(0., -60.).ticks(Some(-0.5));
+    assert_scroll(send_wheel(&mut rt, &sent, fractional), &[1]);
+    let began = rune::WheelEvent::new(0., 0.)
+        .precise(true)
+        .phase(rune::GesturePhase::Began);
+    assert_scroll(send_wheel(&mut rt, &sent, began), &[]);
+    let cell = rt.state.metrics().cell;
+    let precise = rune::WheelEvent::new(0., -120.).precise(true);
+    let expected = (0.5 + 120. / cell.1).trunc() as isize;
+    assert!(expected > 3, "cell height {}", cell.1);
+    assert_scroll(send_wheel(&mut rt, &sent, precise), &[expected]);
+}
+
+#[test]
+fn program_forwarding_caps_each_wheel_event_at_eight_lines() {
+    let notch = rune::WheelEvent::new(0., -120.)
+        .ticks(Some(-1.0))
+        .notch(true);
+
+    let (mut rt, sent) = fixture(b"tracking\x1b[?1000h");
+    rt.update(|s, _| s.settings.terminal.scroll_multiplier = 5.0);
+    let forwarded = send_wheel(&mut rt, &sent, notch);
+    assert_eq!(forwarded.len(), 8);
+    for command in &forwarded {
+        assert!(matches!(command, Command::Wheel(p) if p["delta_y"] == 1));
+    }
+
+    let (mut rt, sent) = fixture(b"\x1b[?1049h");
+    rt.update(|s, _| s.settings.terminal.scroll_multiplier = 5.0);
+    let scrolled = send_wheel(&mut rt, &sent, notch);
+    assert_eq!(scrolled.len(), 16);
+    for (index, command) in scrolled.iter().enumerate() {
+        let Command::Key(payload) = command else {
+            panic!("expected alternate-screen arrow input");
+        };
+        assert_eq!(payload["key"], "arrow_down");
+        assert_eq!(
+            payload["action"],
+            if index % 2 == 0 { "press" } else { "release" }
+        );
+    }
 }

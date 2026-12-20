@@ -324,7 +324,14 @@ fn is_default_scroll_multiplier(value: &f32) -> bool {
 fn deserialize_scroll_multiplier<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_f64().map_or(DEFAULT_SCROLL_MULTIPLIER, |v| {
-        normalize_scroll_multiplier(v as f32)
+        if !v.is_finite() || v <= 0.0 {
+            DEFAULT_SCROLL_MULTIPLIER
+        } else {
+            v.clamp(
+                f64::from(SCROLL_MULTIPLIER_RANGE.0),
+                f64::from(SCROLL_MULTIPLIER_RANGE.1),
+            ) as f32
+        }
     }))
 }
 
@@ -701,6 +708,8 @@ mod tests {
             (serde_json::json!(0.05), 0.25),
             (serde_json::json!(2.5), 2.5),
             (serde_json::json!(99), 5.0),
+            (serde_json::json!(1e50), 5.0),
+            (serde_json::json!(1e-50), 0.25),
             (serde_json::json!("fast"), 1.0),
             (serde_json::json!(null), 1.0),
             (serde_json::json!(true), 1.0),
