@@ -92,6 +92,22 @@ pub(super) fn flush(s: &Workspace, window: &Window, layer: usize) -> bool {
     s.slots.in_workspace() && !layers::floating(&window.layers[layer])
 }
 
+/// Lines a wheel event asks to scroll. Notched mouse wheels move 3 lines per notch, scaled by
+/// the terminal's speed setting, independent of font size and Rune's platform wheel-line
+/// points. Precise touchpad deltas, page-scroll events and tick-less events keep their point
+/// scale; Shift re-routes vertical wheel points into `dx` and leaves the vertical points in
+/// `unrouted_dy`, which is the fallback here.
+fn wheel_lines(e: &WheelEvent, cell_height: f32, scale: f32, multiplier: f32) -> f32 {
+    if !e.precise
+        && !e.page
+        && let Some(ticks) = e.ticks.filter(|ticks| ticks.is_finite())
+    {
+        return ticks * 3.0 * multiplier;
+    }
+    let dy = e.unrouted_dy.filter(|dy| dy.is_finite()).unwrap_or(e.dy);
+    dy / (cell_height * scale) * multiplier
+}
+
 pub(super) fn placement_rect(
     s: &Workspace,
     area: [f32; 4],
@@ -968,13 +984,28 @@ fn pane_card(
                 .on_wheel(move |s: &mut Workspace, e: WheelEvent, tx| {
                     let scale = if e.precise { s.ui_scale() } else { 1. };
                     let cell = s.metrics().cell;
+                    let multiplier = s.settings.terminal.scroll_multiplier();
                     let in_copy = s.copy_mode_on(&k3);
                     let lines = {
                         let Some(t) = s.terminals.get_mut(&k3) else {
                             return false;
                         };
-                        t.scroll -= e.dy / (cell.1 * scale);
-                        let lines = t.scroll.trunc();
+                        let delta = wheel_lines(&e, cell.1, scale, multiplier);
+                        if delta.is_finite() {
+                            if !t.scroll.is_finite() {
+                                t.scroll = 0.;
+                            }
+                            t.scroll -= delta;
+                            if !t.scroll.is_finite() {
+                                t.scroll = 0.;
+                            }
+                        }
+                        let lines = if t.scroll.is_finite() {
+                            t.scroll.trunc()
+                        } else {
+                            t.scroll = 0.;
+                            0.
+                        };
                         if lines != 0. {
                             t.scroll -= lines;
                         }
