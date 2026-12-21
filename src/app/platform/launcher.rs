@@ -42,7 +42,8 @@ pub fn update_launcher(s: &Workspace) -> Result<()> {
     )
 }
 
-/// Refresh an existing managed override after a package upgrade without creating one.
+/// Refresh a managed override at startup, creating one for a saved non-default icon when only
+/// a package launcher exists.
 pub fn sync_launcher(s: &Workspace) -> Result<()> {
     if !editable(s) {
         return Ok(());
@@ -148,37 +149,68 @@ fn marked_entry(system: &str, next: &str) -> Option<String> {
     Some(entry)
 }
 
+enum SystemDesktop {
+    /// The active system launcher uses one of our icon names; this is the marked override
+    /// built from its current content.
+    Found(String),
+    /// No system launcher exists, or the active one no longer uses our icon.
+    MissingOrIncompatible,
+    /// The lookup or read failed transiently; keep any existing override for now.
+    IoError(io::Error),
+}
+
+/// Existing parent components beneath `data` must be real directories, never symlinks, so
+/// writes cannot escape the per-user data root.
+fn real_dirs_under(data: &Path, parts: &[&str]) -> bool {
+    let mut path = data.to_path_buf();
+    for part in parts {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// The first packaged launcher in `$XDG_DATA_DIRS`, following symlinks as Nix profiles do.
-fn read_system_desktop(dirs: &[PathBuf]) -> io::Result<Option<String>> {
+fn managed_from_system(dirs: &[PathBuf], next: &str) -> SystemDesktop {
     for dir in dirs {
         if !dir.is_absolute() {
             continue;
         }
         let path = dir.join("applications").join(format!("{APP_ID}.desktop"));
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return SystemDesktop::IoError(error),
         };
-        if meta.is_file() {
-            return fs::read_to_string(&path).map(Some);
+        if !meta.is_file() {
+            continue;
         }
+        let system = match fs::read_to_string(&path) {
+            Ok(system) => system,
+            Err(error) => return SystemDesktop::IoError(error),
+        };
+        if !has_own_icon(&system) {
+            return SystemDesktop::MissingOrIncompatible;
+        }
+        return match marked_entry(&system, next) {
+            Some(entry) => SystemDesktop::Found(entry),
+            None => SystemDesktop::MissingOrIncompatible,
+        };
     }
-    Ok(None)
-}
-
-/// A marked override built from the active system launcher when its icon is one of ours.
-fn managed_from_system(dirs: &[PathBuf], next: &str) -> io::Result<Option<String>> {
-    let Some(system) = read_system_desktop(dirs)? else {
-        return Ok(None);
-    };
-    if !has_own_icon(&system) {
-        return Ok(None);
-    }
-    Ok(marked_entry(&system, next))
+    SystemDesktop::MissingOrIncompatible
 }
 
 /// Write the chosen icon's SVG into the per-user hicolor theme, returning whether anything
-/// was newly created.
-fn ensure_art(data: &Path, choice: AppIcon) -> Result<bool> {
+/// was newly created. `None` means a parent beneath `data` is a symlink or not a directory.
+fn ensure_art(data: &Path, choice: AppIcon) -> Result<Option<bool>> {
+    if !real_dirs_under(data, &["icons", "hicolor", "scalable", "apps"]) {
+        return Ok(None);
+    }
     let art = app_icon::svg(choice);
     let next = name(art);
     let theme = data.join("icons/hicolor");
@@ -205,14 +237,28 @@ fn ensure_art(data: &Path, choice: AppIcon) -> Result<bool> {
         }
         Err(error) => return Err(error.into()),
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 fn touch_theme(data: &Path) -> Result<()> {
+    if !real_dirs_under(data, &["icons", "hicolor"]) {
+        return Ok(());
+    }
     // Desktop icon loaders check the theme root's timestamp for stale caches.
     let theme = data.join("icons/hicolor");
     fs::File::open(theme)?.set_modified(std::time::SystemTime::now())?;
     Ok(())
+}
+
+fn staged_file(
+    directory: &Path,
+    content: &str,
+    permissions: fs::Permissions,
+) -> Result<NamedTempFile> {
+    let mut file = NamedTempFile::new_in(directory)?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().set_permissions(permissions)?;
+    Ok(file)
 }
 
 fn write_atomic(
@@ -221,15 +267,69 @@ fn write_atomic(
     content: &str,
     permissions: fs::Permissions,
 ) -> Result<()> {
-    let mut file = NamedTempFile::new_in(directory)?;
-    file.write_all(content.as_bytes())?;
-    file.as_file().set_permissions(permissions)?;
-    file.persist(path)?;
+    staged_file(directory, content, permissions)?.persist(path)?;
+    Ok(())
+}
+
+/// Create a new file atomically without replacing anything that appeared concurrently.
+fn create_atomic(
+    path: &Path,
+    directory: &Path,
+    content: &str,
+    permissions: fs::Permissions,
+) -> Result<bool> {
+    match staged_file(directory, content, permissions)?.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Remove a managed override, reporting whether a file was actually removed.
+fn remove_override(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn create_override(
+    data: &Path,
+    choice: AppIcon,
+    dirs: &[PathBuf],
+    notify: &dyn Fn(),
+) -> Result<()> {
+    if choice == AppIcon::default() || !real_dirs_under(data, &["applications"]) {
+        return Ok(());
+    }
+    let next = name(app_icon::svg(choice));
+    let entry = match managed_from_system(dirs, &next) {
+        SystemDesktop::Found(entry) => entry,
+        SystemDesktop::MissingOrIncompatible => return Ok(()),
+        SystemDesktop::IoError(error) => return Err(error.into()),
+    };
+    if ensure_art(data, choice)?.is_none() {
+        return Ok(());
+    }
+    let applications = data.join("applications");
+    fs::create_dir_all(&applications)?;
+    let path = applications.join(format!("{APP_ID}.desktop"));
+    if !create_atomic(
+        &path,
+        &applications,
+        &entry,
+        fs::Permissions::from_mode(0o644),
+    )? {
+        return Ok(());
+    }
+    touch_theme(data)?;
+    notify();
     Ok(())
 }
 
 fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> Result<()> {
-    if !data.is_absolute() {
+    if !data.is_absolute() || !real_dirs_under(data, &["applications"]) {
         return Ok(());
     }
     let applications = data.join("applications");
@@ -239,23 +339,7 @@ fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> 
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if choice == AppIcon::default() {
-                return Ok(());
-            }
-            let Some(entry) = managed_from_system(dirs, &next)? else {
-                return Ok(());
-            };
-            ensure_art(data, choice)?;
-            fs::create_dir_all(&applications)?;
-            write_atomic(
-                &path,
-                &applications,
-                &entry,
-                fs::Permissions::from_mode(0o644),
-            )?;
-            touch_theme(data)?;
-            notify();
-            return Ok(());
+            return create_override(data, choice, dirs, notify);
         }
         Err(error) => return Err(error.into()),
     };
@@ -274,14 +358,15 @@ fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> 
             &applications,
             &meta,
             &entry,
-            span,
             choice,
             dirs,
             notify,
         );
     }
     let target = replaced_entry(&entry, span, &next);
-    let art_changed = ensure_art(data, choice)?;
+    let Some(art_changed) = ensure_art(data, choice)? else {
+        return Ok(());
+    };
     let launcher_changed = target != entry;
     if launcher_changed {
         write_atomic(&path, &applications, &target, meta.permissions())?;
@@ -293,16 +378,20 @@ fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> 
     Ok(())
 }
 
-/// Only look at an existing managed override, never create one or touch unmarked files.
+/// Refresh or create a managed override at startup, leaving unmarked files untouched.
 fn sync_managed(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> Result<()> {
-    if !data.is_absolute() {
+    if !data.is_absolute() || !real_dirs_under(data, &["applications"]) {
         return Ok(());
     }
     let applications = data.join("applications");
     let path = applications.join(format!("{APP_ID}.desktop"));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => meta,
-        _ => return Ok(()),
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return create_override(data, choice, dirs, notify);
+        }
+        Err(error) => return Err(error.into()),
     };
     let entry = fs::read_to_string(&path)?;
     if !is_managed(&entry) {
@@ -320,7 +409,6 @@ fn sync_managed(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn(
         &applications,
         &meta,
         &entry,
-        span,
         choice,
         dirs,
         notify,
@@ -334,22 +422,30 @@ fn refresh_managed(
     applications: &Path,
     meta: &fs::Metadata,
     entry: &str,
-    span: (usize, usize),
     choice: AppIcon,
     dirs: &[PathBuf],
     notify: &dyn Fn(),
 ) -> Result<()> {
     if choice == AppIcon::default() {
-        fs::remove_file(path)?;
-        notify();
+        if remove_override(path)? {
+            notify();
+        }
         return Ok(());
     }
     let next = name(app_icon::svg(choice));
-    let target = match managed_from_system(dirs, &next)? {
-        Some(system) => system,
-        None => replaced_entry(entry, span, &next),
+    let target = match managed_from_system(dirs, &next) {
+        SystemDesktop::Found(system) => system,
+        SystemDesktop::MissingOrIncompatible => {
+            if remove_override(path)? {
+                notify();
+            }
+            return Ok(());
+        }
+        SystemDesktop::IoError(error) => return Err(error.into()),
     };
-    let art_changed = ensure_art(data, choice)?;
+    let Some(art_changed) = ensure_art(data, choice)? else {
+        return Ok(());
+    };
     let launcher_changed = target != entry;
     if launcher_changed {
         write_atomic(path, applications, &target, meta.permissions())?;
@@ -383,10 +479,9 @@ fn emit_icon_changed_at(address: Option<std::ffi::OsString>) {
             else {
                 return;
             };
-            let _ = runtime.block_on(tokio::time::timeout(
-                ICON_CHANGED_TIMEOUT,
-                emit_to_address(&address),
-            ));
+            let _ = runtime.block_on(async {
+                tokio::time::timeout(ICON_CHANGED_TIMEOUT, emit_to_address(&address)).await
+            });
         });
 }
 
@@ -770,6 +865,205 @@ mod tests {
     }
 
     #[test]
+    fn startup_sync_creates_override_for_saved_non_default_icon_and_removes_it_for_shell()
+    -> Result<()> {
+        let folder = Folder::new("launcher-startup");
+        let data = folder.join("data");
+        let system = write_system(&folder, "system", ENTRY);
+        let dirs = vec![system];
+        let target = data.join("applications").join(format!("{APP_ID}.desktop"));
+        let emits = Cell::new(0);
+        let notify = || emits.set(emits.get() + 1);
+
+        // A saved Shell choice creates nothing on a package install.
+        sync_managed(&data, AppIcon::Shell, &dirs, &notify)?;
+        assert!(!data.exists());
+        assert_eq!(emits.get(), 0);
+
+        // A saved non-default choice creates the marked override at startup.
+        sync_managed(&data, AppIcon::Bright, &dirs, &notify)?;
+        let entry = fs::read_to_string(&target)?;
+        assert!(entry.starts_with(&format!("{OVERRIDE_MARKER}\n")));
+        assert!(entry.contains(&format!("Icon={APP_ID}-bright\n")));
+        assert_eq!(entry.matches(OVERRIDE_MARKER).count(), 1);
+        assert_eq!(
+            fs::read_to_string(svg_path(&data, AppIcon::Bright))?,
+            app_icon::svg(AppIcon::Bright).body
+        );
+        assert_eq!(emits.get(), 1);
+
+        // A second sync with nothing changed writes nothing and stays quiet.
+        let theme = data.join("icons/hicolor");
+        fs::File::open(&theme)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        sync_managed(&data, AppIcon::Bright, &dirs, &notify)?;
+        assert_eq!(emits.get(), 1);
+        assert_eq!(theme.metadata()?.modified()?, SystemTime::UNIX_EPOCH);
+
+        // Returning to Shell at startup removes an existing marked override.
+        sync_managed(&data, AppIcon::Shell, &dirs, &notify)?;
+        assert!(!target.exists());
+        assert_eq!(emits.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_managed_override_is_removed_when_system_launcher_disappears_or_changes_icon()
+    -> Result<()> {
+        let folder = Folder::new("launcher-stale");
+        let data = folder.join("data");
+        let system = write_system(&folder, "system", ENTRY);
+        let system_desktop = system
+            .join("applications")
+            .join(format!("{APP_ID}.desktop"));
+        let dirs = vec![system];
+        let target = data.join("applications").join(format!("{APP_ID}.desktop"));
+        let emits = Cell::new(0);
+        let notify = || emits.set(emits.get() + 1);
+
+        update(&data, AppIcon::Bright, &dirs, &notify)?;
+        assert!(target.is_file());
+        assert_eq!(emits.get(), 1);
+
+        // A system launcher that no longer uses our icon retires the stale override.
+        fs::write(&system_desktop, desktop("custom"))?;
+        update(&data, AppIcon::Twilight, &dirs, &notify)?;
+        assert!(!target.exists());
+        assert_eq!(emits.get(), 2);
+
+        // Recreate a valid override, then remove the package launcher entirely.
+        fs::write(&system_desktop, ENTRY)?;
+        update(&data, AppIcon::Vibe, &dirs, &notify)?;
+        assert!(target.is_file());
+        assert_eq!(emits.get(), 3);
+        fs::remove_file(&system_desktop)?;
+        sync_managed(&data, AppIcon::Vibe, &dirs, &notify)?;
+        assert!(!target.exists());
+        assert_eq!(emits.get(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn transient_system_lookup_error_preserves_a_managed_override() -> Result<()> {
+        let folder = Folder::new("launcher-read-error");
+        let data = folder.join("data");
+        let system = write_system(&folder, "system", ENTRY);
+        let dirs = vec![system];
+        let target = data.join("applications").join(format!("{APP_ID}.desktop"));
+        let emits = Cell::new(0);
+        let notify = || emits.set(emits.get() + 1);
+
+        update(&data, AppIcon::Bright, &dirs, &notify)?;
+        let original = fs::read_to_string(&target)?;
+        assert_eq!(emits.get(), 1);
+
+        // A directory that cannot be traversed reports an I/O error, not a missing launcher.
+        let broken = folder.join("broken");
+        fs::create_dir_all(&broken)?;
+        fs::write(broken.join("applications"), b"not a directory")?;
+        let broken_dirs = vec![broken];
+        assert!(sync_managed(&data, AppIcon::Twilight, &broken_dirs, &notify).is_err());
+        assert_eq!(fs::read_to_string(&target)?, original);
+        assert_eq!(emits.get(), 1);
+
+        assert!(update(&data, AppIcon::Twilight, &broken_dirs, &notify).is_err());
+        assert_eq!(fs::read_to_string(&target)?, original);
+        assert_eq!(emits.get(), 1);
+
+        // An unreadable launcher is also an I/O error, not a missing launcher.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable = write_system(&folder, "unreadable", ENTRY);
+            let source = unreadable
+                .join("applications")
+                .join(format!("{APP_ID}.desktop"));
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o000))?;
+            let unreadable_dirs = vec![unreadable];
+            assert!(sync_managed(&data, AppIcon::Twilight, &unreadable_dirs, &notify).is_err());
+            assert_eq!(fs::read_to_string(&target)?, original);
+            assert_eq!(emits.get(), 1);
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_parent_directories_under_data_are_left_alone() -> Result<()> {
+        let folder = Folder::new("launcher-symlink-parents");
+        let system = write_system(&folder, "system", ENTRY);
+        let dirs = vec![system];
+        let emits = Cell::new(0);
+        let notify = || emits.set(emits.get() + 1);
+
+        // applications is a symlink to a directory outside the per-user data root.
+        let data = folder.join("data-apps");
+        let outside = folder.join("outside-apps");
+        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, data.join("applications"))?;
+        update(&data, AppIcon::Bright, &dirs, &notify)?;
+        sync_managed(&data, AppIcon::Bright, &dirs, &notify)?;
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        assert!(!data.join("icons").exists());
+        assert_eq!(emits.get(), 0);
+        let outside_target = outside.join(format!("{APP_ID}.desktop"));
+        fs::write(
+            &outside_target,
+            format!(
+                "{OVERRIDE_MARKER}\n{}",
+                desktop(&format!("{APP_ID}-bright"))
+            ),
+        )?;
+        let before = fs::read_to_string(&outside_target)?;
+        update(&data, AppIcon::Shell, &dirs, &notify)?;
+        sync_managed(&data, AppIcon::Shell, &dirs, &notify)?;
+        assert_eq!(fs::read_to_string(&outside_target)?, before);
+        assert_eq!(emits.get(), 0);
+
+        // icons/hicolor is a symlink to a directory outside the per-user data root.
+        let data = folder.join("data-hicolor");
+        let outside = folder.join("outside-hicolor");
+        fs::create_dir_all(data.join("icons"))?;
+        fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, data.join("icons/hicolor"))?;
+        update(&data, AppIcon::Bright, &dirs, &notify)?;
+        sync_managed(&data, AppIcon::Bright, &dirs, &notify)?;
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        assert!(!data.join("applications").exists());
+        assert_eq!(emits.get(), 0);
+
+        // scalable/apps is a symlink to a directory outside the per-user data root.
+        let data = folder.join("data-scalable-apps");
+        let outside = folder.join("outside-scalable-apps");
+        fs::create_dir_all(data.join("icons/hicolor/scalable"))?;
+        fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, data.join("icons/hicolor/scalable/apps"))?;
+        update(&data, AppIcon::Bright, &dirs, &notify)?;
+        sync_managed(&data, AppIcon::Bright, &dirs, &notify)?;
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        assert!(!data.join("applications").exists());
+        assert_eq!(emits.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_creation_refuses_to_clobber_and_removal_tolerates_missing_files() -> Result<()> {
+        let folder = Folder::new("launcher-atomic");
+        let path = folder.join("existing");
+        fs::write(&path, "original")?;
+        let permissions = fs::Permissions::from_mode(0o644);
+        assert!(!create_atomic(
+            &path,
+            folder.path(),
+            "replacement",
+            permissions
+        )?);
+        assert_eq!(fs::read_to_string(&path)?, "original");
+        assert!(!remove_override(&folder.join("missing"))?);
+        assert!(remove_override(&path)?);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn first_system_data_dir_match_wins() -> Result<()> {
         let folder = Folder::new("launcher-precedence");
         let data = folder.join("data");
@@ -871,7 +1165,7 @@ mod tests {
                 .path(ICON_CHANGED_PATH)
                 .build()?;
             let mut stream = zbus::MessageStream::for_match_rule(rule, &observer, None).await?;
-            emit_to_address(&address).await?;
+            emit_icon_changed_at(Some(address.clone().into()));
             let signal = tokio::time::timeout(Duration::from_secs(2), stream.next())
                 .await
                 .expect("iconChanged signal timed out")
