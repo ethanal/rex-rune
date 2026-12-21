@@ -181,8 +181,17 @@ fn next_and_previous_tab_step_from_this_clients_tab_and_stop_at_the_ends() {
 
 #[test]
 fn next_and_previous_tab_wrap_inside_the_current_session_when_enabled() {
-    let (mut ws, rx) = drifted("split", "single");
+    let (fixture, _) = drifted("split", "single");
+    let mut ws = workspace_hosts(2);
+    for host in &mut ws.hosts {
+        host.model = fixture.hosts[0].model.clone();
+    }
+    let rx = capture_host(&mut ws, 0);
+    let other_host = capture_host(&mut ws, 1);
     ws.settings.interface.wrap_tab_navigation = true;
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows.push(
+        serde_json::from_value(serde_json::json!({"window_id": "third", "layers": []})).unwrap(),
+    );
     ws.hosts[0].model.sessions.push(session("other"));
     ws.hosts[0].model.views.insert(
         "other".into(),
@@ -218,8 +227,10 @@ fn next_and_previous_tab_wrap_inside_the_current_session_when_enabled() {
         .collect();
     assert_eq!(
         sent,
-        [("s".into(), "split".into()), ("s".into(), "single".into())]
+        [("s".into(), "third".into()), ("s".into(), "single".into())]
     );
+    assert_eq!(rt.state.active, 0);
+    assert!(navigations(&other_host).is_empty());
 }
 
 #[test]

@@ -126,6 +126,8 @@ fn tab_wrap_acts_only_on_the_focused_workspace_slot() {
         let view = s.hosts[0].model.views.get_mut("s0").unwrap();
         view.windows
             .push(serde_json::from_value(json!({"window_id": "last", "layers": []})).unwrap());
+        view.windows
+            .push(serde_json::from_value(json!({"window_id": null, "layers": []})).unwrap());
         s.split_workspace(SplitAxis::Horizontal, tx);
         s.focus_slot(SlotId(0), tx);
     });
