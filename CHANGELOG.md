@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Configurable working directory for new tabs ([#478](https://github.com/shuv1337/rex-rune/issues/478)).** Settings → Terminal → Tabs adds **New tab working directory** (`terminal.new_tab_cwd`), defaulting to **Inherit focused pane** (omitted from `workspace.json`), with **Home directory (~)** (`"home"`, omitting `cwd` so local and remote Rex servers start in their user's home directory) and **Custom directory** (`"custom"`, using `terminal.new_tab_cwd_path` and falling back to the server's home when blank). It applies to `client.tab.new`, the toolbar `+` button, Commands, slot menus and tab menus, while pane splits (`pane.split`) always continue inheriting the source pane's working directory. `client.tab.new` also accepts an optional `{"cwd": "..."}` keybinding argument that overrides the setting. Thanks to Meni Yakove ([@myakove](https://github.com/myakove)) for the request.
+
 ### Fixed
 
 - **App icon choice reaches the KDE Plasma panel on package installs ([#476](https://github.com/shuv1337/rex-rune/issues/476)).** Package installs keep the launcher in a system data directory, so choosing a non-default app icon in Settings now writes a marked per-user override from that launcher, and a saved non-default icon also creates it at startup without choosing it again. The override refreshes on icon changes and on startup so package updates to `Exec=`, `Comment=` and similar fields stay visible instead of permanently shadowed (on Nix, after `nix profile upgrade`, the override refreshes on the next launch). Switching back to Shell removes the marked override so the package's own icon shows, and a managed override is removed if its package launcher disappears or no longer uses a Rex Rune icon. Existing unmarked per-user launchers are still updated in place, and custom icon names and symlinks are left alone. Creating or updating the icon theme emits KDE's `org.kde.KIconLoader.iconChanged(0)` session-bus signal off the UI thread, so a running Plasma panel reloads the chosen icon without a relaunch. Thanks to [@aptinio](https://github.com/aptinio) for the report.

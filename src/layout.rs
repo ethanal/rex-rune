@@ -20,8 +20,13 @@ pub fn shell_layout(shell: Option<&str>, theme: Option<&SetTheme>) -> Value {
 }
 
 /// Set the server-side starting directory of a new terminal, without changing shell or theme.
-/// A layout that is not a single block is left alone.
+/// Empty, whitespace-only, or control-character paths are ignored, and a layout that is not a
+/// single block is left alone.
 pub fn with_cwd(layout: &mut Value, cwd: &str) {
+    let cwd = cwd.trim();
+    if cwd.is_empty() || cwd.chars().any(char::is_control) {
+        return;
+    }
     if let Some(block) = layout.get_mut("block").filter(|b| b.is_object()) {
         block["options"]["cwd"] = json!(cwd);
     }
@@ -103,6 +108,17 @@ fn with_cwd_keeps_the_shell_and_theme_and_leaves_splits_alone() {
     let mut split = json!({"split":{}});
     with_cwd(&mut split, "/srv/app");
     assert_eq!(split, json!({"split":{}}));
+
+    let mut clean = shell_layout(Some("zsh"), None);
+    for blank in ["", "   \t ", "/srv/\napp", "/srv/\0app"] {
+        with_cwd(&mut clean, blank);
+        assert_eq!(clean["block"]["options"], json!({"shell":"zsh"}));
+    }
+    with_cwd(&mut clean, "  /srv/app  ");
+    assert_eq!(
+        clean["block"]["options"],
+        json!({"shell":"zsh","cwd":"/srv/app"})
+    );
 }
 
 #[cfg(test)]
