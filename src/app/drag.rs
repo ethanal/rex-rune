@@ -228,10 +228,12 @@ impl State {
         self.gesture.is_some()
     }
 
-    /// The mouse carrying a switcher row is no longer over the window.
+    /// The mouse carrying a switcher row or host is no longer over the window.
     fn left_window(&self, tx: &Tx) -> bool {
         self.gesture.as_ref().is_some_and(|g| {
-            matches!(g.item, Item::Switcher(..)) && g.hovers && !pointer_in_window(tx)
+            matches!(g.item, Item::Switcher(..) | Item::Host(_))
+                && g.hovers
+                && !pointer_in_window(tx)
         })
     }
 
@@ -819,9 +821,10 @@ impl Workspace {
         self.switcher_in_order() && self.hosts[host].model.connected
     }
 
-    /// A switcher drag ends when the pointer leaves the window: the platform may report no
-    /// motion after that, and a release would otherwise drop at the last gap it saw inside.
-    pub(super) fn end_switcher_drag_outside(&mut self, tx: &Tx) -> bool {
+    /// A drag that only the window can drop ends when the pointer leaves the window: the
+    /// platform may report no motion after that, and a release would otherwise drop at the
+    /// last gap it saw inside.
+    pub(super) fn end_pointer_drag_outside(&mut self, tx: &Tx) -> bool {
         if !self.rearrange.left_window(tx) {
             return false;
         }

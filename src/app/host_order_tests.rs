@@ -104,6 +104,8 @@ fn quiet(sent: &Sent) {
                     | HostCommand::Request { .. }
                     | HostCommand::Reconnect
                     | HostCommand::Visibility(_)
+                    | HostCommand::PutSharedHost { .. }
+                    | HostCommand::RemoveSharedHost { .. }
             ),
             "a server was asked for something"
         );
@@ -308,6 +310,53 @@ fn escape_and_what_ends_the_list_cancel_a_carried_host_but_a_connection_does_not
         let expected = if survives { [1, 0, 2] } else { [0, 1, 2] };
         assert_eq!(order(&rt.state), expected, "{reason}");
         drop(sent);
+    }
+}
+
+#[test]
+fn leaving_the_window_ends_a_host_drag_and_a_release_out_there_moves_nothing() {
+    // The platform may report nothing after the leave: the release then arrives at the
+    // last point seen inside, here a valid gap.
+    for polled in [false, true] {
+        let (ws, sent) = hosts(3);
+        let mut rt = runtime(ws);
+        settle(&mut rt);
+        quiet_start(&sent);
+        let from = at(&rt, "host-label:0", 0.3, 0.5);
+        let to = at(&rt, "group:1", 0.4, 0.8);
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        assert!(has(&rt, "drag-insertion"), "polled={polled}");
+        // Inside the window the app's poll leaves the drag alone.
+        rt.update(|s, tx| {
+            crate::app::poll(s, 0., tx);
+        });
+        frame(&mut rt);
+        assert!(has(&rt, "drag-insertion"), "polled={polled}");
+        rt.pointer_leave();
+        if polled {
+            rt.update(|s, tx| {
+                crate::app::poll(s, 0., tx);
+            });
+            frame(&mut rt);
+            assert!(rt.state.rearrange.gesture.is_none());
+            assert!(!has(&rt, "drag-insertion"), "the cue goes with the pointer");
+        }
+        up(&mut rt, to);
+        settle(&mut rt);
+        assert_eq!(order(&rt.state), [0, 1, 2], "polled={polled}");
+        assert!(rt.state.rearrange.gesture.is_none(), "polled={polled}");
+        assert!(!has(&rt, "drag-insertion"), "polled={polled}");
+        quiet(&sent);
+        // Back inside, the next drag works as before.
+        let from = at(&rt, "host-label:0", 0.3, 0.5);
+        let to = at(&rt, "group:1", 0.4, 0.8);
+        down(&mut rt, from);
+        motion(&mut rt, to);
+        up(&mut rt, to);
+        settle(&mut rt);
+        assert_eq!(order(&rt.state), [1, 0, 2], "polled={polled}");
+        quiet(&sent);
     }
 }
 
@@ -566,7 +615,7 @@ fn what_named_a_host_before_the_move_names_the_same_host_after_it() {
 
 #[test]
 fn a_shared_host_list_read_keeps_the_order_chosen_here() {
-    let (mut ws, _sent) = hosts(3);
+    let (mut ws, sent) = hosts(3);
     let source = ws.settings.hosts[0].endpoint.clone();
     ws.shared_hosts.source_override = Some(source.clone());
     for i in [1, 2] {
@@ -604,6 +653,7 @@ fn a_shared_host_list_read_keeps_the_order_chosen_here() {
         ws.hosts[..3].iter().map(|h| h.id).collect::<Vec<_>>(),
         [ids[2], ids[0], ids[1]]
     );
+    quiet(&sent);
 }
 
 #[test]
