@@ -180,6 +180,76 @@ fn next_and_previous_tab_step_from_this_clients_tab_and_stop_at_the_ends() {
 }
 
 #[test]
+fn next_and_previous_tab_wrap_inside_the_current_session_when_enabled() {
+    let (mut ws, rx) = drifted("split", "single");
+    ws.settings.interface.wrap_tab_navigation = true;
+    ws.hosts[0].model.sessions.push(session("other"));
+    ws.hosts[0].model.views.insert(
+        "other".into(),
+        serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "session_id": "other",
+            "active_window_id": "other-tab",
+            "windows": [{"window_id": "other-tab", "layers": []}]
+        }))
+        .unwrap(),
+    );
+    let mut rt = runtime(ws);
+    rt.update(|s, tx| {
+        for action in ["client.tab.previous", "client.tab.next"] {
+            assert!(crate::app::actions::run(
+                s,
+                action,
+                &serde_json::Value::Null,
+                tx
+            ));
+        }
+    });
+    let sent: Vec<_> = rx
+        .try_iter()
+        .filter_map(|c| match c {
+            HostCommand::Navigate {
+                session,
+                window: Some(window),
+                ..
+            } => Some((session, window)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [("s".into(), "split".into()), ("s".into(), "single".into())]
+    );
+}
+
+#[test]
+fn next_and_previous_tab_do_nothing_with_fewer_than_two_tabs() {
+    for wrap in [false, true] {
+        for count in [0, 1] {
+            let (mut ws, rx) = drifted("single", "single");
+            ws.settings.interface.wrap_tab_navigation = wrap;
+            ws.hosts[0]
+                .model
+                .views
+                .get_mut("s")
+                .unwrap()
+                .windows
+                .truncate(count);
+            let mut tx = rune::Tx::default();
+            for action in ["client.tab.previous", "client.tab.next"] {
+                assert!(crate::app::actions::run(
+                    &mut ws,
+                    action,
+                    &serde_json::Value::Null,
+                    &mut tx
+                ));
+            }
+            assert!(navigations(&rx).is_empty(), "wrap={wrap}, tabs={count}");
+        }
+    }
+}
+
+#[test]
 fn next_tab_during_a_navigation_to_another_session_steps_that_session_or_nothing() {
     let mut tx = rune::Tx::default();
     let (mut ws, rx) = drifted("single", "single");

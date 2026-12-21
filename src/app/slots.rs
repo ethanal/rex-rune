@@ -1653,10 +1653,13 @@ impl Workspace {
             let index = windows
                 .iter()
                 .position(|w| w.window_id.as_ref() == Some(current))?;
-            windows
-                .get(index.checked_add_signed(direction)?)?
-                .window_id
-                .clone()
+            let next = super::tabs::stepped_tab_index(
+                index,
+                windows.len(),
+                direction,
+                self.settings.interface.wrap_tab_navigation,
+            )?;
+            windows[next].window_id.clone()
         })();
         if let Some(window) = id
             && let Some(session) = self.model().selected.clone()
