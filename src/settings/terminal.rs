@@ -270,11 +270,14 @@ impl NewTabCwd {
     }
 }
 
-/// Sanitize a custom new-tab directory path: trimmed, non-empty, and free of control
-/// characters.
+/// Sanitize a custom new-tab directory path: reject control characters anywhere in the raw
+/// input before trimming outer spaces, and require a non-empty path.
 pub fn sanitize_new_tab_cwd(path: &str) -> Option<&str> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
     let trimmed = path.trim();
-    (!trimmed.is_empty() && !trimmed.chars().any(char::is_control)).then_some(trimmed)
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Default terminal scroll speed multiplier.
@@ -865,15 +868,20 @@ mod tests {
         assert!(saved["terminal"].get("new_tab_cwd").is_none());
         assert_eq!(saved["terminal"]["new_tab_cwd_path"], "/srv/work");
 
-        // Whitespace and control characters are sanitized on load and lookup.
+        // Whitespace and control characters are sanitized on load and lookup; control chars
+        // anywhere (leading, trailing, or internal) are rejected before trimming.
         for (raw, expected) in [
             ("", None),
-            ("   \t  ", None),
+            ("     ", None),
             ("  /srv/app  ", Some("/srv/app")),
+            ("\t/srv/app", None),
+            ("/srv/app\n", None),
+            ("/srv/app\r", None),
             ("/srv/bad\npath", None),
+            ("/srv/bad\tpath", None),
             ("/srv/bad\0path", None),
         ] {
-            assert_eq!(sanitize_new_tab_cwd(raw), expected);
+            assert_eq!(sanitize_new_tab_cwd(raw), expected, "{raw:?}");
         }
         std::fs::write(
             &path,
@@ -882,6 +890,22 @@ mod tests {
         .unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.terminal.new_tab_cwd_path, "/srv/trimmed");
+
+        for control in ["\t/srv/app", "/srv/app\n", "/srv/app\r", "/srv/\0app"] {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "terminal": { "new_tab_cwd": "custom", "new_tab_cwd_path": control }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let rejected = Settings::load(&path).unwrap();
+            assert!(
+                rejected.terminal.new_tab_cwd_path.is_empty(),
+                "expected control-char path {control:?} to be cleared"
+            );
+        }
 
         std::fs::write(
             &path,

@@ -755,14 +755,17 @@ Commands, the toolbar `+` button, slot menus and tab menus start:
 - **Home directory (~)** (`"home"`): omits `cwd` from `session.new_window` so the
   server starts the new tab in the server user's home directory on both local
   and remote hosts.
-- **Custom directory** (`"custom"`): starts in the path saved under
+- **Custom directory** (`"custom"`): starts in the absolute path saved under
   `terminal.new_tab_cwd_path` on the tab's host (edited in the **Custom
-  directory** field). A blank or whitespace-only path omits `cwd` so the server
-  starts in its home directory, and Rex falls back to its home directory if the
-  path does not exist on that host.
+  directory** field). Rex Server does not expand `~/…` in `options.cwd`, and
+  Rex Rune never expands `~` against the local `$HOME` (choose **Home directory
+  (~)** for the server user's home directory). A blank or whitespace-only path
+  omits `cwd` so the server starts in its home directory, and Rex falls back to
+  its home directory if the path does not exist on that host.
 
 A `client.tab.new` keybinding can also pass `{"cwd": "/path/on/host"}` in
-`shortcuts.json` to override the setting for that shortcut.
+`shortcuts.json` to override the setting for that shortcut (using an absolute
+path on that host, since Rex Server does not expand `~/…` there).
 
 ## Integrations, notifications and sounds
 

@@ -1701,6 +1701,4 @@ fn new_tab_cwd_setting_controls_tabs_while_splits_keep_inheriting() {
             "/opt/override"
         );
     }
-
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }

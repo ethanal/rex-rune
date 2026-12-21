@@ -433,7 +433,6 @@ fn new_tab_cwd_settings_choose_edit_save_and_omit_defaults() {
     assert_eq!(rt.state.settings.terminal.new_tab_cwd, NewTabCwd::Inherit);
     assert!(disk(&rt)["terminal"].get("new_tab_cwd").is_none());
     assert!(!has(&rt, "new-tab-cwd-path"));
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 /// What a pane's worker was sent, besides selection events.

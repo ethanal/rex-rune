@@ -545,7 +545,8 @@ fn padding_card(s: &Workspace) -> El {
 fn tabs_section(s: &Workspace) -> El {
     let config = &s.settings.terminal;
     let custom_label = "Custom directory";
-    let custom_help = "Path on the tab's host. Blank starts in the server's home directory.";
+    let custom_help =
+        "Absolute path on the tab's host (use Home directory for ~). Blank starts in home.";
     let custom = if config.new_tab_cwd == NewTabCwd::Custom {
         let mut field = rune_kit::TextInput::new(&s.new_tab_cwd_input)
             .placeholder("/path/to/directory")

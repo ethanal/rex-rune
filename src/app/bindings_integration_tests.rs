@@ -1885,5 +1885,4 @@ fn new_tab_keybinding_cwd_override_dispatches_and_rejects_blank_cwd() {
         false,
     );
     assert!(rx.try_iter().next().is_none());
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }

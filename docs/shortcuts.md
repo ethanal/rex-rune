@@ -219,7 +219,8 @@ uses defaults and appears in Settings → Shortcuts → Problems.
 }
 ```
 
-`client.tab.new` accepts an optional `{"cwd": "<path>"}` argument that overrides
+`client.tab.new` accepts an optional `{"cwd": "<path>"}` argument (an absolute
+path on the tab's host; Rex Server does not expand `~/…` there) that overrides
 the **New tab working directory** setting in Settings → Terminal → Tabs for that
 binding.
 
