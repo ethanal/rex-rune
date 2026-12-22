@@ -261,7 +261,7 @@ pub fn normalize_scroll_multiplier(multiplier: f32) -> f32 {
     }
 }
 
-/// The Terminal page's cursor, keyboard, scrolling and selection settings.
+/// The Terminal page's cursor, keyboard, scrolling, selection and clipboard settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -288,6 +288,9 @@ pub struct TerminalConfig {
     pub show_recent_paths: bool,
     /// Text selected with the pointer goes to the clipboard when the button is released.
     pub copy_on_selection: bool,
+    /// Allow terminal programs to read this client's clipboard through OSC 52.
+    #[serde(skip_serializing_if = "is_default")]
+    pub allow_osc52_reads: bool,
     /// Text selected with the pointer also becomes the desktop's primary selection, and a
     /// middle-click pastes that selection unless the program is tracking the mouse.
     pub primary_selection: bool,
@@ -372,6 +375,7 @@ impl Default for TerminalConfig {
             links_open_apps: AppLinks::default(),
             show_recent_paths: true,
             copy_on_selection: false,
+            allow_osc52_reads: false,
             primary_selection: false,
             selection_foreground: SelectionColor::default(),
             selection_background: SelectionColor::default(),
@@ -474,6 +478,7 @@ mod tests {
                     links_open_apps: AppLinks::NeverOpen,
                     show_recent_paths: false,
                     copy_on_selection: true,
+                    allow_osc52_reads: true,
                     primary_selection: true,
                     selection_foreground: color,
                     selection_background: color,
@@ -599,6 +604,23 @@ mod tests {
                 .terminal
                 .keep_program_background
         );
+    }
+
+    #[test]
+    fn osc52_reads_require_explicit_opt_in() {
+        for json in [
+            r#"{}"#,
+            r#"{"terminal":{"copy_on_selection":true}}"#,
+            r#"{"terminal":{"allow_osc52_reads":false}}"#,
+        ] {
+            let settings: Settings = serde_json::from_str(json).unwrap();
+            assert!(!settings.terminal.allow_osc52_reads);
+            assert!(
+                serde_json::to_value(settings).unwrap()["terminal"]
+                    .get("allow_osc52_reads")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

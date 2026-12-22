@@ -125,6 +125,45 @@ fn app_link_choices_persist_locally() {
 }
 
 #[test]
+fn osc52_read_choices_are_global_and_persist_locally() {
+    let mut rt = terminal_settings(|_| {});
+    let control = "osc52-reads";
+    assert!(!rt.state.settings.terminal.allow_osc52_reads);
+    reveal(&mut rt, control);
+    assert_eq!(element(&rt, control).label.as_deref(), Some("Deny all"));
+    click(&mut rt, control);
+    settle(&mut rt);
+    let options: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "menuitem")
+        .map(|e| e.label.unwrap())
+        .collect();
+    assert_eq!(options, ["Deny all", "Allow all"]);
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+
+    for (label, allow) in [("Allow all", true), ("Deny all", false)] {
+        choose(&mut rt, control, label);
+        assert_eq!(element(&rt, control).label.as_deref(), Some(label));
+        assert_eq!(rt.state.settings.terminal.allow_osc52_reads, allow);
+        let path = &rt.state.settings_path;
+        assert_eq!(
+            Settings::load(path).unwrap().terminal.allow_osc52_reads,
+            allow
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            json["terminal"]
+                .get("allow_osc52_reads")
+                .and_then(|v| v.as_bool()),
+            allow.then_some(true),
+        );
+    }
+}
+
+#[test]
 fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
     let rt = terminal_settings(|_| {});
     let page = rect(&rt, "settings-scroll:terminal");
@@ -144,6 +183,7 @@ fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
         "Keyboard",
         "Scrolling",
         "Selection",
+        "Clipboard",
         "Default shell",
         "Titles",
     ];
@@ -1510,6 +1550,7 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
                 "program-background",
             ),
             ("osc 11", "Keep program backgrounds", "program-background"),
+            ("osc 52", "Clipboard reads (OSC 52)", "osc52-reads"),
             ("cursor style", "Cursor style", "cursor-style"),
             ("force style", "Force style", "cursor-force"),
             ("blink", "Blink speed", "cursor-blink"),

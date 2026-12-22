@@ -1,4 +1,4 @@
-//! Terminal display and selection settings. Previews reuse the real grid renderer.
+//! Terminal settings. Previews reuse the real grid renderer.
 use super::widgets::Pill;
 use super::{
     panel::Intent,
@@ -597,6 +597,20 @@ pub fn terminal(s: &Workspace) -> El {
         keyboard(s),
         scrolling(s),
         selection(s, &inks),
+        section(
+            "Clipboard",
+            [card([select_row(
+                "osc52-reads",
+                "Clipboard reads (OSC 52)",
+                "Allow all lets terminal programs, including remote ones, read text from this computer’s clipboard without asking.",
+                &["Deny all", "Allow all"],
+                usize::from(s.settings.terminal.allow_osc52_reads),
+                |s, i, _| {
+                    s.settings.terminal.allow_osc52_reads = i == 1;
+                    s.save();
+                },
+            )])],
+        ),
         section(
             "Default shell",
             [
