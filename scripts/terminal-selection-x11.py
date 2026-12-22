@@ -6,6 +6,7 @@ Uses Tk as an independent X11 clipboard client (no xclip required).
 REX_BIN selects the built client. Never uses an inherited server, HOME or display.
 Artifacts go under ~/.cache/agent-ws unless REX_SELECTION_WORK is set.
 """
+import base64
 import importlib.util
 import json
 import os
@@ -94,6 +95,7 @@ def collect(mode, gesture):
     tracking = mode.startswith("mouse")
     program.write_text("import os,sys,tty,termios,select,time\n"
         "fd=0; old=termios.tcgetattr(fd); tty.setraw(fd)\n"
+        + ("os.write(1, b'\\x1b]52;c;?\\x1b\\\\')\n" if mode.startswith("osc52") else "")
         + ("sys.stdout.write('\\x1b[?1000h\\x1b[?1006h');sys.stdout.flush()\n" if tracking else "")
         + f"open({str(ready)!r},'w').close()\n"
         "data=b''; until=time.monotonic()+2\n"
@@ -132,14 +134,20 @@ try:
     time.sleep(.3)
     assert read() == "clipboard sentinel" and read("PRIMARY") == "primary sentinel"
     print("PASS defaults do not copy or replace PRIMARY", flush=True)
+    assert collect("osc52-deny", lambda: None) == b""
+    print("PASS Deny all does not answer OSC 52", flush=True)
     app.terminate()
     app.wait(timeout=10)
     data = json.loads(config.read_text())
-    data["terminal"] = {"copy_on_selection": True, "primary_selection": True,
+    data["terminal"] = {"copy_on_selection": True, "primary_selection": True, "allow_osc52_reads": True,
                         "cursor_style": "bar", "cursor_force": True,
                         "selection_background": "cell_foreground", "selection_rounded": True}
     config.write_text(json.dumps(data))
     app, window = desk.launch(sid, config, size="1024x700", log=log)
+    sentinel()
+    expected = b"\x1b]52;c;" + base64.b64encode(b"clipboard sentinel") + b"\x1b\\"
+    assert collect("osc52-allow", lambda: None) == expected
+    print("PASS Allow all returns exactly one OSC 52 reply to a raw PTY", flush=True)
     sample()
     sentinel()
     start_drag()

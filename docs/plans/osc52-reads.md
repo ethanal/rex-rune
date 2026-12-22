@@ -1,6 +1,6 @@
 # Clipboard reads by terminal programs (OSC 52)
 
-Status: **Research only, based on v0.23.1.** No change to clipboard access.
+Status: **Implemented on the fork with a global opt-in.** Based on v0.23.1.
 
 ## Why reads are off
 
@@ -16,30 +16,17 @@ asking before an OSC 52 read and a setting to allow or deny it. The
 [the firm rules](../parity-rules.md) do not single out clipboard reads.
 That supports proposing consent, not silently turning on reads.
 
-## First experiment, before adding settings
+## Transport experiment
 
-`terminal.clipboard_read` in `vendor/rexrs/src/api/generated/terminal.rs`
-fetches a copy already stored **on the server**. It cannot answer a program
-asking for the desktop clipboard. Keep that path and its tests intact.
+On a disposable Rex 1.1.0-preview.2 server at API revisions 41 and 64,
+a raw PTY's OSC 52 query arrived unchanged on the data stream, without a
+control event or automatic reply. `terminal.clipboard_read` fetches an
+existing server copy; it is unrelated. `terminal.write` delivered a synthetic
+reply byte for byte, even after the intended wait interval. There is no
+request ID or process-level expiry. Clients can only bound the risk of late
+or duplicate replies, not eliminate it.
 
-On a disposable server, have a raw-mode test program issue an OSC 52 `c;?`
-query. Observe both control events and live pane data, then test a fixed
-synthetic reply without touching the desktop clipboard. Check for a server
-reply, duplicate delivery with two clients, and replay on reconnect. Verify
-that a late reply cannot become shell input after the program stops waiting.
-If no safe request and reply path exists, document the required server support
-rather than simulating a user paste.
-
-## Proposed checks if the experiment succeeds
-
-- Ask first, with Deny focused and the destination host identified by the
-  client. Only local user input can consent. Scope remembered Allow to a saved
-  host, invalidate it on endpoint changes, and support explicit Deny.
-- Accept only live requests from the focused visible pane. Bind consent to
-  the host, session, pane instance and connection and stream generations.
-  Recheck after the asynchronous read. Drop pending work on blur, target
-  change, timeout, restore or reconnect. Never retry.
-- Test with a fake clipboard: refusal must not read it, approval returns
-  bounded text once, and neither logs nor recordings contain the reply.
-  Cover fragmented queries, prompt floods, stale approvals and ordinary
-  keyboard paste and OSC 52 copies separately.
+The [global setting](../terminal.md#clipboard-osc-52) defaults to Deny all.
+Ghostty parses live queries; only a focused pane can request a text reply.
+The worker rechecks the target and a 500 ms deadline before sending. It
+never retries. Test with `scripts/terminal-selection-x11.py` on private X11.

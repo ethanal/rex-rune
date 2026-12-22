@@ -1,5 +1,9 @@
 # Rex Rune patch
 
+`Terminal::observe_clipboard_queries` registers an opt-in deny callback so
+Ghostty emits empty replies locally. Rex Rune recognizes only the OSC 52
+reply shapes, without a second VT parser or retaining borrowed FFI data.
+
 This is the crates.io `ghostty-vt` 0.8.0+ghostty.1.4.0-main.83fb956 source from
 `prabirshrestha/gpui-cn`, commit `e49d909b2ceae040714aa53cd38f97faa4f85cd2`,
 path `crates/ghostty-vt`. The original README and license files are preserved.

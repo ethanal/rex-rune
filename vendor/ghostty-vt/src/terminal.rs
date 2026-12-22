@@ -774,6 +774,16 @@ impl Terminal {
         self.get_optional(Data::SCROLLBACK_MAX_LINES)
     }
 
+    /// Have the VT emit empty clipboard responses as PtyWrite events.
+    /// No system clipboard is accessed.
+    pub fn observe_clipboard_queries(&mut self) -> Result<()> {
+        let f: ffi::TerminalClipboardReadFn = Some(cb_empty_clipboard);
+        self.set_ptr(
+            Opt::CLIPBOARD_READ,
+            f.map_or(std::ptr::null(), |p| p as *const c_void),
+        )
+    }
+
     /// Set the maximum decoded bytes a single Kitty clipboard protocol
     /// (OSC 5522) write transaction may accumulate.
     ///
@@ -1112,6 +1122,27 @@ unsafe extern "C" fn cb_device_attributes(
             true
         }
         None => false,
+    }
+}
+
+unsafe extern "C" fn cb_empty_clipboard(
+    _t: ffi::Terminal,
+    _ud: *mut c_void,
+    read: *const ffi::ClipboardRead,
+) {
+    let reply = ffi::ClipboardReadReply {
+        size: std::mem::size_of::<ffi::ClipboardReadReply>(),
+        result: ffi::ClipboardReadResult::DENIED,
+        contents: std::ptr::null(),
+        contents_len: 0,
+        available: std::ptr::null(),
+        available_len: 0,
+        remember: false,
+    };
+    // SAFETY: both pointers are valid for this synchronous callback. The
+    // reply re-enters cb_write_pty; don't borrow Shared across it.
+    if let Some(f) = unsafe { (*read).reply } {
+        unsafe { f(read, &raw const reply) };
     }
 }
 

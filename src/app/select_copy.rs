@@ -24,6 +24,46 @@ impl Workspace {
         self.refresh_terminal(key);
         self.deliver_copy_yank(key, tx);
         self.copy_selected(key, tx);
+        self.answer_osc52(key, tx);
+    }
+
+    fn answer_osc52(&mut self, key: &(HostId, String), tx: &mut Tx) {
+        let Some(query) = self.terminals.get(key).and_then(|term| {
+            term.connection
+                .model
+                .lock()
+                .expect("terminal model")
+                .osc52
+                .take()
+        }) else {
+            return;
+        };
+        let key = key.clone();
+        let focus = self.focus_generation;
+        let allowed = move |s: &Workspace, tx: &Tx| {
+            s.settings.terminal.allow_osc52_reads
+                && s.window_focused
+                && s.focus_generation == focus
+                && s.panel.is_none()
+                && !s.in_copy_mode()
+                && !tx.text_focused()
+                && s.hosts[s.active].id == key.0
+                && s.input_block().as_ref() == Some(&key.1)
+                && s.terminals
+                    .get(&key)
+                    .is_some_and(|term| term.search.is_none() && term.status().live)
+        };
+        if !allowed(self, tx) || !query.current(self.model(), focus) {
+            return;
+        }
+        tx.read_clipboard(move |s: &mut Workspace, content, tx| {
+            if allowed(s, tx)
+                && query.current(s.model(), focus)
+                && let Some(reply) = query.reply(focus, content.text())
+            {
+                s.send(s.active, rex_rune::connection::HostCommand::Osc52(reply));
+            }
+        });
     }
 
     fn deliver_copy_yank(&mut self, key: &(HostId, String), tx: &mut Tx) {

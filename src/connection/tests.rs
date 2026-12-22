@@ -5406,3 +5406,61 @@ async fn disconnected_terminal_commands_from_old_session_are_ignored_after_rebin
     assert_eq!(workers["block:moved"].size, Some((100, 30, 800, 600)));
     assert!(matches!(data_rx.try_recv(), Ok(DataCommand::Search(_))));
 }
+
+#[test]
+fn osc52_reply_is_bound_to_the_original_pane_connection_and_focus() {
+    let mut view = terminal_view("s", 1, &[("b", None)]);
+    view.windows[0].focused_block_id = Some("b".into());
+    let mut host = HostModel {
+        connected: true,
+        visible: true,
+        selected: Some("s".into()),
+        views: HashMap::from([("s".into(), view)]),
+        ..Default::default()
+    };
+    let (wake, rx) = flume::bounded(1);
+    let pane = PaneShared {
+        model: Arc::new(Mutex::new(Model {
+            session: "s".into(),
+            block: "b".into(),
+            connected: true,
+            control_connected: true,
+            ..Default::default()
+        })),
+        wake,
+        host_wake: title_wake::HostWake::new(flume::unbounded().0),
+        dial: Default::default(),
+    };
+    host.terminals.insert(
+        "b".into(),
+        Connection {
+            model: pane.model.clone(),
+            commands: TerminalSender::new(flume::unbounded().0, "s".into(), "b".into()),
+            wake: rx,
+        },
+    );
+    clipboard::queue(
+        &pane,
+        crate::terminal::Osc52 {
+            target: 'c',
+            end: "\x1b\\",
+        },
+    );
+    let query = pane.model.lock().unwrap().osc52.take().unwrap();
+    assert!(query.current(&host, 0));
+    host.window_focus.set(false, 1);
+    assert!(!query.current(&host, 0));
+    host.window_focus.set(true, 2);
+    assert!(!query.current(&host, 0));
+    host.connection_epoch += 1;
+    assert!(!query.current(&host, 2));
+    host.connection_epoch -= 1;
+    pane.model.lock().unwrap().restore_generation += 1;
+    assert!(!query.current(&host, 2));
+    pane.model.lock().unwrap().restore_generation -= 1;
+    let reply = query.reply(2, "a\nb").unwrap();
+    assert_eq!(
+        reply.request(&host).unwrap(),
+        json!({"session_id":"s","block_id":"b","args":{"data":"\x1b]52;c;YQpi\x1b\\"}})
+    );
+}

@@ -615,6 +615,8 @@ pub struct ClaimResult {
 
 #[derive(Default)]
 pub struct Model {
+    pub osc52: Option<clipboard::Query>,
+    pub osc52_last: Option<Instant>,
     pub input_acks: InputAcks,
     pub rtt: Arc<Rtt>,
     pub stream_epoch: u64,
@@ -1341,6 +1343,7 @@ impl PaneFocus {
 }
 
 pub enum HostCommand {
+    Osc52(clipboard::Reply),
     FocusActivityPane(PaneFocus),
     Close {
         kind: HumanClose,
@@ -4881,7 +4884,7 @@ async fn run_host(
                     m.pairing_in_flight = false;
                     m.pairing_result = Some("Pairing action not sent while disconnected.".into());
                 }),
-                HostCommand::WatchPairing { .. } | HostCommand::ForgetPairingLink { .. } => {},
+                HostCommand::Osc52(_) | HostCommand::WatchPairing { .. } | HostCommand::ForgetPairingLink { .. } => {},
                 HostCommand::ReloadConfig { .. } => {
                     shared.update(|m| m.config_reloads.push(ConfigReload::NotSent));
                 }
@@ -5929,6 +5932,16 @@ async fn handle_command(
     endpoint: &str,
 ) -> Result<CommandEffect> {
     match command {
+        HostCommand::Osc52(reply) => {
+            let request = reply.request(&shared.model.lock().expect("host model"));
+            if let Some(payload) = request {
+                // Raw terminal response, not a bracketed paste or a key. Never retry.
+                let _ = control
+                    .transport()
+                    .detach("com.superlogical.terminal.write", payload)
+                    .await?;
+            }
+        }
         HostCommand::PerformReply {
             epoch,
             call_id,
@@ -6751,6 +6764,10 @@ async fn run_data(
                                 sync_just_ended = true;
                                 break;
                             }
+                        }
+                        if let Some(query) = stream.osc52.take()
+                            && visible && stream.exit_code.is_none() {
+                            clipboard::queue(&shared,query);
                         }
                         if visible
                             && sync_end_due(

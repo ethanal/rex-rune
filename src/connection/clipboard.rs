@@ -1,5 +1,4 @@
-//! Terminal-initiated copies (OSC 52 and server-side selection). Clipboard reads are
-//! deliberately unsupported: a remote program must never read the desktop clipboard.
+//! Terminal-initiated copies and opt-in OSC 52 desktop text queries.
 use super::{Client, HostModel, request};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -107,4 +106,100 @@ pub async fn read(control: &mut Client, session: &str, payload: &Value) -> Resul
         block: block.into(),
         text,
     })
+}
+
+use super::{Model, PaneShared};
+use crate::terminal::Osc52;
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+/// A single outstanding query, pinned to the terminal which produced it.
+/// No Debug implementation: replies contain sensitive text.
+pub struct Query {
+    osc: Osc52,
+    pane: Weak<Mutex<Model>>,
+    session: String,
+    block: String,
+    epoch: u64,
+    stream: u64,
+    restore: u64,
+    at: Instant,
+}
+pub struct Reply {
+    query: Query,
+    focus: u64,
+    data: String,
+}
+
+pub(super) fn queue(shared: &PaneShared, osc: Osc52) {
+    let mut m = shared.model.lock().expect("terminal model");
+    if !m.connected
+        || !m.control_connected
+        || m.osc52_last
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+    {
+        return;
+    }
+    let at = Instant::now();
+    m.osc52_last = Some(at);
+    m.osc52 = Some(Query {
+        osc,
+        pane: Arc::downgrade(&shared.model),
+        session: m.session.clone(),
+        block: m.block.clone(),
+        epoch: m.control_epoch,
+        stream: m.stream_epoch,
+        restore: m.restore_generation,
+        at,
+    });
+    let _ = shared.wake.try_send(());
+}
+impl Query {
+    pub fn current(&self, host: &HostModel, focus: u64) -> bool {
+        if !host.connected
+            || host.connection_epoch != self.epoch
+            || !host.window_focus.matches(focus)
+            || !accepts(host, &self.session, &self.block)
+            || self.at.elapsed() > Duration::from_millis(500)
+        {
+            return false;
+        }
+        host.terminals.get(&self.block).is_some_and(|term| {
+            if !self.pane.ptr_eq(&Arc::downgrade(&term.model)) {
+                return false;
+            }
+            let m = term.model.lock().expect("terminal model");
+            m.connected
+                && m.control_connected
+                && m.control_epoch == self.epoch
+                && m.stream_epoch == self.stream
+                && m.restore_generation == self.restore
+                && m.session == self.session
+                && m.osc52_last == Some(self.at)
+        })
+    }
+    pub fn reply(self, focus: u64, text: &str) -> Option<Reply> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if text.len() > MAX_COPY_BYTES {
+            return None;
+        }
+        let data = format!(
+            "\x1b]52;{};{}{}",
+            self.osc.target,
+            STANDARD.encode(text),
+            self.osc.end
+        );
+        Some(Reply {
+            query: self,
+            focus,
+            data,
+        })
+    }
+}
+impl Reply {
+    pub(super) fn request(self, host: &HostModel) -> Option<Value> {
+        self.query.current(host,self.focus).then(||json!({"session_id":self.query.session,"block_id":self.query.block,"args":{"data":self.data}}))
+    }
 }

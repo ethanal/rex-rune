@@ -114,8 +114,7 @@ and on a private Wayland compositor, and through a private `ssh://` login).
 - The selections `c`, `p` and `s` (and an empty one) all go to the clipboard; the
   primary selection is never set. The server drops a target of several letters
   such as `cp`.
-- Read requests (`?`) are never answered, so a remote program can't read your
-  clipboard.
+
 - The server drops, without any event or notice here, a payload that is not valid
   base64, is empty or is not UTF-8 text, and a very large one: 6,000,000 bytes
   arrived and 6,291,456 did not in the server used for the check; the exact
@@ -123,6 +122,19 @@ and on a private Wayland compositor, and through a private `ssh://` login).
   (`MAX_COPY_BYTES` in `src/connection/clipboard.rs`; this limit was read in the
   code, not reached in a test).
 - Only the newest copy counts when several arrive together.
+
+### Let terminal programs paste from this computer
+
+**Settings → Terminal → Clipboard → Clipboard reads (OSC 52)** applies to
+all hosts, local and remote. **Deny all** (default) ignores queries. **Allow
+all** (`terminal.allow_osc52_reads: true`) answers them with desktop clipboard
+text without prompting. Neither option changes normal keyboard paste.
+
+Only enable this if you trust all terminal output. Even printing a file can
+request clipboard text, including passwords. Replies go to the focused pane
+as terminal input. The client drops stale requests, but Rex cannot guarantee
+the requesting program is still waiting when a reply arrives. Another
+client attached to the same pane may also answer.
 
 ### Programs that don't copy through OSC 52
 
