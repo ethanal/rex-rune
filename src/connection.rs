@@ -5936,10 +5936,11 @@ async fn handle_command(
             let request = reply.request(&shared.model.lock().expect("host model"));
             if let Some(payload) = request {
                 // Raw terminal response, not a bracketed paste or a key. Never retry.
-                let _ = control
+                let response = control
                     .transport()
                     .detach("com.superlogical.terminal.write", payload)
                     .await?;
+                drop(response);
             }
         }
         HostCommand::PerformReply {
